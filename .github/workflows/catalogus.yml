@@ -28,14 +28,20 @@ jobs:
       - name: Bibliotheek ophalen
         uses: actions/checkout@v7
 
-      - name: Catalogus genereren
+      - name: Pillow installeren
         run: |
-          python3 <<'PY'
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --disable-pip-version-check Pillow
+
+      - name: Catalogus en thumbnails genereren
+        run: |
+          .venv/bin/python <<'PY'
           import json
           import shutil
           import hashlib
           from pathlib import Path
           from urllib.parse import quote
+          from PIL import Image, ImageOps
 
           root = Path("afbeeldingen")
           output = Path("public")
@@ -50,10 +56,9 @@ jobs:
           }
 
           extensies = {".png", ".jpg", ".jpeg", ".webp"}
-          catalogus = {
-              "versie": 1,
-              "categorieen": []
-          }
+          catalogus = {"versie": 1, "categorieen": []}
+          aantallen = []
+          ids = set()
 
           for map in sorted(root.iterdir()):
               if not map.is_dir():
@@ -61,29 +66,41 @@ jobs:
 
               categorie = {
                   "id": map.name,
-                  "naam": namen.get(
-                      map.name,
-                      map.name.replace("-", " ").title()
-                  ),
+                  "naam": namen.get(map.name, map.name.replace("-", " ").title()),
                   "afbeeldingen": []
               }
 
               for bestand in sorted(map.iterdir()):
-                  if not bestand.is_file():
-                      continue
-                  if bestand.suffix.lower() not in extensies:
+                  if not bestand.is_file() or bestand.suffix.lower() not in extensies:
                       continue
 
                   pad = bestand.as_posix()
+                  afbeelding_id = hashlib.sha256(pad.encode("utf-8")).hexdigest()[:24]
+                  if afbeelding_id in ids:
+                      raise ValueError(f"Dubbel afbeeldings-ID: {pad}")
+                  ids.add(afbeelding_id)
+
                   doel = output / bestand
                   doel.parent.mkdir(parents=True, exist_ok=True)
                   shutil.copy2(bestand, doel)
 
+                  thumb_pad = Path("thumbnails") / f"{afbeelding_id}.webp"
+                  thumb_doel = output / thumb_pad
+                  thumb_doel.parent.mkdir(parents=True, exist_ok=True)
+                  with Image.open(bestand) as origineel:
+                      img = ImageOps.exif_transpose(origineel)
+                      img.thumbnail((180, 320), Image.Resampling.LANCZOS)
+                      img = img.convert("RGBA" if "A" in img.getbands() or "transparency" in img.info else "RGB")
+                      for kwaliteit in (75, 65, 55, 45):
+                          img.save(thumb_doel, "WEBP", quality=kwaliteit, method=6)
+                          if thumb_doel.stat().st_size <= 25000:
+                              break
+                  aantallen.append(thumb_doel.stat().st_size)
+
                   categorie["afbeeldingen"].append({
-                      "id": hashlib.sha256(
-                          pad.encode("utf-8")
-                      ).hexdigest()[:24],
-                      "bestand": quote(pad, safe="/")
+                      "id": afbeelding_id,
+                      "bestand": quote(pad, safe="/"),
+                      "thumbnail": quote(thumb_pad.as_posix(), safe="/")
                   })
 
               if categorie["afbeeldingen"]:
@@ -92,7 +109,10 @@ jobs:
           with open(output / "catalogus.json", "w", encoding="utf-8") as f:
               json.dump(catalogus, f, ensure_ascii=False, indent=2)
 
-          print("Catalogus succesvol aangemaakt")
+          print(f"Catalogus succesvol aangemaakt: {len(aantallen)} afbeeldingen en thumbnails")
+          if aantallen:
+              print(f"Thumbnails totaal: {sum(aantallen)} bytes; maximum: {max(aantallen)} bytes")
+              print(f"Thumbnails boven 25 kB: {sum(n > 25000 for n in aantallen)}")
           PY
 
       - name: Pages configureren
